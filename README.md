@@ -4,7 +4,7 @@ O cenário inicial é um ajuste de HPA em PRD. A regra do piloto exige CAT e CAB
 
 ## Testar no computador
 
-1. Extraia o ZIP e execute `python3 local.py` na pasta do projeto.
+1. Clone este repositório e execute `python3 local.py` na pasta do projeto.
 2. Abra http://127.0.0.1:8000. Em **Nova GMUD**, clique em **Preencher exemplo de HPA** e envie.
 3. Troque para o perfil **CAT** e devolva com uma justificativa. Volte a **Solicitante**, edite e reenvie. Aprove no **CAT** e depois no **CAB**.
 4. Volte ao perfil **Solicitante**, inicie a execução dentro da janela e conclua com uma evidência. Expanda o histórico para conferir as decisões.

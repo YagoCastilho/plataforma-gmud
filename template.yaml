@@ -1,0 +1,105 @@
+AWSTemplateFormatVersion: '2010-09-09'
+Transform: AWS::Serverless-2016-10-31
+Description: Piloto de gestão de mudanças com triagem no Amazon Bedrock
+Parameters:
+  UserPoolId:
+    Type: String
+  ClientId:
+    Type: String
+  LoginDomain:
+    Type: String
+    AllowedPattern: 'https://[A-Za-z0-9.-]+'
+  AgentId:
+    Type: String
+    AllowedPattern: '[A-Za-z0-9]{10}'
+  AgentAlias:
+    Type: String
+    AllowedPattern: '[A-Za-z0-9]{10}'
+Resources:
+  Changes:
+    Type: AWS::DynamoDB::Table
+    DeletionPolicy: Retain
+    UpdateReplacePolicy: Retain
+    Properties:
+      BillingMode: PAY_PER_REQUEST
+      AttributeDefinitions: [{AttributeName: id, AttributeType: S}]
+      KeySchema: [{AttributeName: id, KeyType: HASH}]
+      StreamSpecification:
+        StreamViewType: NEW_IMAGE
+      PointInTimeRecoverySpecification:
+        PointInTimeRecoveryEnabled: true
+  Portal:
+    Type: AWS::Serverless::HttpApi
+    Properties:
+      Auth:
+        Authorizers:
+          Cognito:
+            IdentitySource: '$request.header.Authorization'
+            JwtConfiguration:
+              issuer: !Sub 'https://cognito-idp.${AWS::Region}.${AWS::URLSuffix}/${UserPoolId}'
+              audience: [!Ref ClientId]
+        DefaultAuthorizer: Cognito
+  App:
+    Type: AWS::Serverless::Function
+    Properties:
+      CodeUri: app/
+      Handler: main.handler
+      Runtime: python3.12
+      Timeout: 120
+      Environment:
+        Variables:
+          TABLE: !Ref Changes
+          CLIENT_ID: !Ref ClientId
+          LOGIN_DOMAIN: !Ref LoginDomain
+          AGENT_ID: !Ref AgentId
+          AGENT_ALIAS: !Ref AgentAlias
+      Policies:
+        - Statement:
+            - Effect: Allow
+              Action: ['dynamodb:GetItem', 'dynamodb:PutItem', 'dynamodb:Scan']
+              Resource: !GetAtt Changes.Arn
+            - Effect: Allow
+              Action: 'bedrock:InvokeAgent'
+              Resource: !Sub 'arn:${AWS::Partition}:bedrock:${AWS::Region}:${AWS::AccountId}:agent-alias/${AgentId}/${AgentAlias}'
+        - DynamoDBStreamReadPolicy:
+            TableName: !Ref Changes
+            StreamName: '*'
+      Events:
+        Web:
+          Type: HttpApi
+          Properties:
+            ApiId: !Ref Portal
+            Method: GET
+            Path: /
+            Auth:
+              Authorizer: NONE
+        List:
+          Type: HttpApi
+          Properties:
+            ApiId: !Ref Portal
+            Method: GET
+            Path: /api
+        Submit:
+          Type: HttpApi
+          Properties:
+            ApiId: !Ref Portal
+            Method: POST
+            Path: /api
+        Decision:
+          Type: HttpApi
+          Properties:
+            ApiId: !Ref Portal
+            Method: POST
+            Path: /api/{id}
+        Triage:
+          Type: DynamoDB
+          Properties:
+            Stream: !GetAtt Changes.StreamArn
+            StartingPosition: TRIM_HORIZON
+            BatchSize: 1
+            FilterCriteria:
+              Filters:
+                - Pattern: '{"dynamodb":{"NewImage":{"state":{"S":["Em triagem"]}}}}'
+Outputs:
+  PortalUrl:
+    Value: !Sub 'https://${Portal}.execute-api.${AWS::Region}.${AWS::URLSuffix}/'

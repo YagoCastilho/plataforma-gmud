@@ -1,0 +1,175 @@
+<!doctype html>
+<html lang="pt-BR">
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Gestão de mudanças</title>
+<style>
+*{box-sizing:border-box}body{margin:0;background:#f2f5fa;color:#18283d;font:16px system-ui,sans-serif}
+header{background:#14243c;color:white;padding:30px max(24px,calc((100% - 1060px)/2));display:flex;align-items:center;justify-content:space-between;gap:16px;flex-wrap:wrap}
+h1,h2,h3,p{margin:0 0 12px} header p{margin:0;color:#cbd8eb} main{max-width:1100px;margin:auto;padding:24px}
+section,article{background:white;border:1px solid #dbe3ef;border-radius:14px;padding:22px;margin:0 0 16px}
+summary{cursor:pointer;font-weight:700} form,details[open]>div{margin-top:16px} label{display:block;font-weight:600;margin:12px 0}
+textarea,input,select{width:100%;padding:10px;border:1px solid #8797af;border-radius:8px;font:inherit;margin-top:4px}
+button{background:#175bc7;color:white;border:0;border-radius:8px;padding:10px 14px;font:600 15px system-ui;cursor:pointer;margin:4px 6px 4px 0}
+button.secondary{background:#e7edf7;color:#173660}button:disabled{opacity:.6} pre{white-space:pre-wrap;font:inherit}
+.tag{display:inline-block;background:#e9f0ff;color:#17427d;padding:4px 9px;border-radius:6px;font-weight:650}
+#status{min-height:24px;color:#a03225} li{margin:8px 0;overflow-wrap:anywhere}
+</style>
+<header><div><h1>Gestão de mudanças</h1><p>Triagem, CAT, CAB e execução</p></div><div id="identity"></div></header>
+<main>
+<p id="status" role="status"></p>
+<section id="new" hidden><details><summary>Nova GMUD</summary><div id="form"></div></details></section>
+<div id="queue"></div>
+</main>
+<script>
+const config = __CONFIG__;
+const $ = id => document.getElementById(id);
+const fields = {title:'Título',impact:'Impacto',plan:'Plano de implementação',rollback:'Plano e gatilho de reversão',validation:'Critérios de validação',window:'Início da janela de 1 hora'};
+const identity = $('identity');
+let role = 'Solicitante';
+let token = sessionStorage.getItem('gmud-token');
+const redirect = location.origin + '/';
+const encoder = new TextEncoder();
+const base64url = bytes => btoa(String.fromCharCode(...bytes)).replaceAll('+','-').replaceAll('/','_').replaceAll('=','');
+function element(tag, text, parent) {
+  const child = document.createElement(tag);
+  if (text) child.textContent = text;
+  parent?.append(child);
+  return child;
+}
+function button(text,parent,action,secondary=false) {
+  const b = element('button',text,parent);
+  b.type = 'button';
+  if (secondary) b.className = 'secondary';
+  b.onclick = async () => {
+    b.disabled = true;
+    try { $('status').textContent=''; await action(); }
+    catch (error) { $('status').textContent=error.message; }
+    finally { b.disabled=false; }
+  };
+  return b;
+}
+async function login() {
+  const verifier=base64url(crypto.getRandomValues(new Uint8Array(48)));
+  const state=crypto.randomUUID();
+  sessionStorage.setItem('gmud-pkce',JSON.stringify({verifier,state}));
+  const challenge=base64url(new Uint8Array(await crypto.subtle.digest('SHA-256',encoder.encode(verifier))));
+  location.href=config.domain+'/oauth2/authorize?'+new URLSearchParams({
+    client_id:config.client, redirect_uri:redirect, response_type:'code', scope:'openid',
+    state, code_challenge:challenge, code_challenge_method:'S256'
+  });
+}
+async function exchange(params) {
+  const stored=JSON.parse(sessionStorage.getItem('gmud-pkce')||'null');
+  sessionStorage.removeItem('gmud-pkce');
+  history.replaceState({},'',redirect);
+  if (!stored || params.get('state')!==stored.state) throw Error('Sessão de login inválida.');
+  const response=await fetch(config.domain+'/oauth2/token',{method:'POST',body:new URLSearchParams({
+    grant_type:'authorization_code',client_id:config.client,redirect_uri:redirect,
+    code:params.get('code'),code_verifier:stored.verifier
+  })});
+  if (!response.ok) throw Error('Falha ao concluir o login.');
+  token=(await response.json()).access_token;
+  sessionStorage.setItem('gmud-token',token);
+}
+async function api(path='', data) {
+  const headers = config.local ? {'X-Demo':role} : {Authorization:'Bearer '+token};
+  if (data) headers['Content-Type']='application/json';
+  const res=await fetch('/api'+path,{method:data?'POST':'GET',headers,body:data?JSON.stringify(data):undefined});
+  if (res.status===401) {
+    sessionStorage.removeItem('gmud-token');
+    throw Error('Sessão expirada. Recarregue a página para entrar novamente.');
+  }
+  const result=await res.json();
+  if (!res.ok) throw Error(result.error || 'Operação indisponível.');
+  return result;
+}
+function localDate(date) {
+  return new Date(date.getTime()-date.getTimezoneOffset()*60000).toISOString().slice(0,16);
+}
+function form(parent,row) {
+  const f=element('form','',parent);
+  if (!row && config.local) button('Preencher exemplo de HPA',f,()=>{
+    const values={title:'Ajuste de HPA em PRD',impact:'Alterar o escalonamento de um serviço em PRD.',
+      plan:'Aplicar a configuração de HPA na janela e acompanhar as réplicas.',
+      rollback:'Restaurar o manifesto anterior se a taxa de 5xx ultrapassar 1% por 5 minutos.',
+      validation:'Conferir p95, taxa de 5xx e réplicas no Datadog.',window:localDate(new Date())};
+    for(const [key,value] of Object.entries(values)) f.elements[key].value=value;
+  },true);
+  for (const [key,label] of Object.entries(fields)) {
+    const wrap=element('label',label,f);
+    const input=element(key==='title'||key==='window'?'input':'textarea','',wrap);
+    if (key==='window') input.type='datetime-local';
+    input.name=key; input.required=true; input.maxLength=1600;
+    if(row) input.value=key==='window'?localDate(new Date(row.window)):row[key];
+  }
+  const b=element('button',row?'Reenviar ao CAT':'Enviar para triagem',f);
+  f.onsubmit=async e=>{
+    e.preventDefault(); b.disabled=true;
+    try {
+      $('status').textContent='';
+      const data=Object.fromEntries(new FormData(f));
+      data.window=new Date(data.window).toISOString();
+      await api(row?'/'+row.id:'',row?{...data,action:'reenviar',rev:row.rev}:data);
+      f.reset(); $('new').querySelector('details').open=false;
+      await refresh();
+    } catch(error) { $('status').textContent=error.message; }
+    finally { b.disabled=false; }
+  };
+}
+const actions={CAT:['aprovar','devolver','reprovar'],CAB:['aprovar','devolver','reprovar'],
+  Aprovada:['executar'],'Em execução':['concluir','falha']};
+const captions={aprovar:'Aprovar',devolver:'Devolver para ajustes',reprovar:'Reprovar',
+  executar:'Iniciar execução',concluir:'Concluir',falha:'Registrar falha'};
+function render(row, actor, roles) {
+  const card=element('article','',$('queue'));
+  element('h2',row.title,card);
+  element('p',row.state,card).className='tag';
+  element('p','Janela: '+new Date(row.window).toLocaleString('pt-BR')+' · 1 hora',card);
+  for (const key of ['impact','plan','rollback','validation']) element('p',fields[key]+' — '+row[key],card);
+  if (row.review) {
+    element('h3','Parecer · '+row.review.source,card);
+    element('pre',row.review.text,card);
+  }
+  const timeline=element('details','',card);
+  element('summary','Histórico de decisões',timeline);
+  const list=element('ul','',timeline);
+  for (const h of row.history) element('li',new Date(h.at*1000).toLocaleString('pt-BR')+' · '+h.actor+' · '+h.action+(h.note?' · '+h.note:''),list);
+  if (row.state==='Em triagem') button('Atualizar parecer',card,refresh,true);
+  if (row.state==='Ajustes' && (actor===row.owner)) form(card,row);
+  const canAct = ['CAT','CAB'].includes(row.state)
+    ? roles.includes(row.state) && actor!==row.owner && (row.state!=='CAB'||actor!==row.cat_actor)
+    : actor===row.owner;
+  const available=canAct?actions[row.state]:null;
+  if (!available) return;
+  const note=available[0]==='executar'?null:element('textarea','',element('label',row.state==='Em execução'?'Evidência ou link':'Justificativa da decisão',card));
+  for (const action of available) button(captions[action],card,async()=>{
+    await api('/'+row.id,{action,note:note?.value||'',rev:row.rev});
+    await refresh();
+  },action!=='aprovar'&&action!=='concluir');
+}
+async function refresh() {
+  const {actor,roles,rows}=await api();
+  $('queue').replaceChildren();
+  $('new').hidden=config.local&&role!=='Solicitante';
+  element('h2','GMUDs',$('queue'));
+  if (!rows.length) element('p','Nenhuma GMUD nesta fila.',$('queue'));
+  rows.forEach(row=>render(row,actor,roles));
+}
+async function start() {
+  if(config.local) {
+    const select=element('select','',element('label','Perfil de teste',identity));
+    for(const name of ['Solicitante','CAT','CAB']) element('option',name,select);
+    select.onchange=async()=>{role=select.value;await refresh();};
+  } else {
+    const params=new URLSearchParams(location.search);
+    if(params.has('code')) await exchange(params);
+    if(!token) {button('Entrar',identity,login);return;}
+    button('Sair',identity,()=>{sessionStorage.removeItem('gmud-token');location.replace(redirect);},true);
+  }
+  form($('form'));
+  await refresh();
+}
+start().catch(error=>{$('status').textContent=error.message;});
+</script>
+</html>
